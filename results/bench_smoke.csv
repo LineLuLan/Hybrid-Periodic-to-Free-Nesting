@@ -1,0 +1,4 @@
+file,n_max,shelf_n,b_n,final_n,ms,ne_checker,strategy,attempts
+set_000000.json,35,25,29,29,28596,0,ab,0
+set_000020.json,42,28,34,34,28597,0,ab,0
+set_000040.json,9,5,7,7,28541,0,ab,0

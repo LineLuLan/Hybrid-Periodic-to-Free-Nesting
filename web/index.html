@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Giác sơ đồ | HPFN</title>
+  <script src="/app.js" defer></script>
+  <style>
+    :root {
+      --ink: #172f42;
+      --muted: #516779;
+      --line: #d6e0e5;
+      --accent: #006d64;
+      --soft: #e4f5ef;
+      --radius: 10px;
+      font: 16px/1.5 "Segoe UI", system-ui, sans-serif;
+      color: var(--ink);
+      background: #f3f6f8;
+      font-variant-numeric: tabular-nums;
+    }
+    * { box-sizing: border-box }
+    [hidden] { display: none !important }
+    body, h1, h2, p, dl, dd { margin: 0 }
+    main, header > div { width: min(1184px, 92%); margin: auto }
+    header { background: white; border-bottom: 1px solid var(--line) }
+    header > div, .brand, form, .action, .picker, .heading, .summary, dl {
+      display: flex; align-items: center; gap: 14px;
+    }
+    header > div { min-height: 76px; gap: 22px }
+    .brand { font-size: 22px; font-weight: 800; gap: 9px; letter-spacing: .03em }
+    h1 { font-size: 19px; font-weight: 600; padding-left: 22px; border-left: 1px solid var(--line) }
+    h2 { font-size: 19px; letter-spacing: -.02em }
+    main { padding: 28px 0 48px }
+    section, form {
+      background: white; border: 1px solid var(--line); border-radius: 16px;
+      padding: 22px 26px; margin-bottom: 20px; box-shadow: 0 2px 3px #17374505;
+    }
+    form { gap: 20px }
+    .picker { position: relative; flex: 1; min-width: 0; cursor: pointer; overflow-wrap: anywhere }
+    .picker input {
+      position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer;
+    }
+    .picker:focus-within, .action:focus-visible { outline: 3px solid #3076c1; outline-offset: 4px }
+    .action {
+      justify-content: center; gap: 9px; border: 1px solid transparent;
+      min-height: 46px; padding: 10px 20px; font: inherit; font-weight: 600;
+      border-radius: var(--radius); cursor: pointer; text-decoration: none;
+      background: var(--accent); color: white;
+    }
+    .action svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8 }
+    .picker .action { background: white; color: var(--ink); border-color: #b4c5ce; flex: none }
+    .picker:hover .action { background: #f3f6f8 }
+    button { min-width: 124px }
+    button:disabled { background: #617685; cursor: default }
+    button:enabled:hover, a:hover { background: #005950 }
+    #filename, dt, th, #hint { color: var(--muted); font-size: 14px }
+    #error { color: #a12826; margin: 0 0 20px; overflow-wrap: anywhere }
+    .heading, .summary { justify-content: space-between; flex-wrap: wrap }
+    .heading { margin-bottom: 18px }
+    #phase {
+      font-size: 14px; font-weight: 600; padding: 5px 12px; border-radius: 20px;
+      color: var(--accent); background: var(--soft);
+    }
+    #phase[data-state="failed"] { color: #962e26; background: #fff0ec }
+    #phase[data-state="running"] { color: #225c99; background: #eaf4ff }
+    .canvas {
+      display: grid; place-items: center; outline: 1px solid #b8cbd3;
+      background: radial-gradient(#cddce2 1px, transparent 1px) center / 16px 16px #f7fafb;
+    }
+    #empty { text-align: center; padding: 36px 12px; color: var(--muted); font-size: 15px }
+    #empty svg { display: block; margin: 0 auto 14px; width: 144px; max-width: 100% }
+    #sheet { display: block; width: 100%; background: white }
+    .summary { margin-top: 20px }
+    dl { flex-wrap: wrap; column-gap: 32px }
+    dd { font-weight: 650; font-size: 22px }
+    #hint { margin-top: 3px }
+    table { border-collapse: collapse; width: 100%; text-align: right }
+    th, td { padding: 12px; border-bottom: 1px solid var(--line); font-weight: 500 }
+    th:first-child { text-align: left }
+    tbody th { color: var(--ink); font-size: inherit }
+    thead { background: #f3f6f8 }
+    tr:last-child > * { border-bottom: none }
+    thead th { font-weight: 600 }
+    #job-list table { table-layout: fixed; overflow-wrap: anywhere }
+    #job-list th:first-child { width: 26% }
+    #job-list th:nth-child(2) { width: 22% }
+    #job-list :is(th, td):nth-child(-n+2) { text-align: left }
+    #jobs tr { cursor: pointer }
+    #jobs tr:hover { background: #f3f6f8 }
+    #jobs tr[aria-current="true"] { background: var(--soft); box-shadow: inset 4px 0 var(--accent) }
+    #jobs tr[aria-current="true"] td:first-child { font-weight: 700 }
+    #jobs tr:focus-visible { outline: 3px solid #3076c1; outline-offset: -3px }
+    #jobs [data-state="failed"] { color: #962e26 }
+    #jobs a { display: inline-block; padding: 10px 0; color: var(--accent); font-weight: 600 }
+    #jobs a:hover { color: #005950; background: transparent; text-decoration-thickness: 2px }
+    #selected-name { font-size: 14px; color: var(--muted); overflow-wrap: anywhere }
+    @media (max-width: 960px) {
+      #job-list thead { display: none }
+      #jobs tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px }
+      #jobs tr + tr { border-top: 1px solid var(--line) }
+      #jobs td { text-align: left; border: none; padding: 4px 8px; font-size: 14px }
+      #jobs td:nth-child(-n+2) { grid-column: 1 / -1 }
+      #jobs td:nth-child(n+3):nth-child(-n+5)::before {
+        content: attr(data-label); display: block; color: var(--muted); font-weight: 400;
+      }
+      #jobs td:last-child { align-self: center }
+    }
+    @media (max-width: 700px) {
+      header > div { min-height: 64px; gap: 14px }
+      h1 { padding-left: 14px; font-size: 17px }
+      main { padding-top: 16px }
+      section, form { padding: 16px; margin-bottom: 14px; border-radius: 12px }
+      form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px }
+      .picker { display: grid; gap: 6px }
+      .action { padding: 9px 12px }
+      button { min-width: 88px; align-self: start }
+      #download { width: 100% }
+      dl { column-gap: 24px }
+      th, td { padding: 10px 3px; font-size: 13px; overflow-wrap: anywhere }
+      table { table-layout: fixed }
+      th:first-child { width: 22% }
+      th:nth-child(2), th:nth-child(3) { width: 10% }
+      th:nth-child(4) { width: 32% }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <span class="brand">
+        <svg aria-hidden="true" width="35" height="35" viewBox="0 0 36 36">
+          <rect width="36" height="36" rx="8" fill="#006d64"/>
+          <path fill="#fff" d="M7 7h9v11l-9 5zM20 7h9v6l-9 5zM7 27l22-10v12H7z"/>
+        </svg>
+        HPFN
+      </span>
+      <h1>Giác sơ đồ</h1>
+    </div>
+  </header>
+  <main>
+    <form id="upload">
+      <label class="picker">
+        <span class="action">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h7l2 3h9v11H3zM3 10V4h8l2 2h7v3"/></svg>
+          Chọn tệp JSON
+        </span>
+        <span id="filename"></span>
+        <input type="file" id="file" accept=".json,application/json" multiple required>
+      </label>
+      <button class="action" id="send" disabled>
+        Gửi
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></svg>
+      </button>
+    </form>
+    <p id="error" role="alert" hidden></p>
+    <section id="job-list" aria-labelledby="job-title" hidden>
+      <div class="heading">
+        <h2 id="job-title">Danh sách tệp</h2>
+        <button class="action" id="download-all" disabled>Tải tất cả</button>
+      </div>
+      <table aria-labelledby="job-title">
+        <thead>
+          <tr>
+            <th>Tệp</th><th>Trạng thái</th><th>Thời gian</th>
+            <th>Số bộ / Tối đa</th><th>Ne (nghiêm ngặt)</th><th>Kết quả</th>
+          </tr>
+        </thead>
+        <tbody id="jobs"></tbody>
+      </table>
+    </section>
+    <section aria-labelledby="layout">
+      <div class="heading">
+        <div>
+          <h2 id="layout">Sơ đồ cắt</h2>
+          <p id="selected-name"></p>
+        </div>
+        <span id="phase" role="status">Chờ tệp</span>
+      </div>
+      <div class="canvas">
+        <div id="empty">
+          <svg aria-hidden="true" viewBox="0 0 150 96" stroke-linejoin="round" stroke-width="1.6">
+            <g fill="#d5eee9" stroke="#137669">
+              <path d="M19 10 42 4Q50 21 67 21L62 89H6L9 44Q25 40 19 10Z"/>
+              <path d="M76 7H104Q101 34 120 38L111 87H75Z" fill="#fff"/>
+              <path d="M117 8H145L142 31Q121 32 117 8Z"/>
+              <path d="M124 45 144 48 140 86 119 84Z" fill="#fff"/>
+            </g>
+            <path d="M24 14 40 9Q49 24 62 25L58 85H10L13 47Q29 40 24 14ZM80 11H100Q98 34 115 41L107 83H79Z"
+                  stroke="#39978c" stroke-dasharray="3 3" fill="none"/>
+          </svg>
+          <p id="message">Chọn tệp JSON để bắt đầu.</p>
+        </div>
+        <svg id="sheet" role="img" aria-label="Vị trí các mảnh rập trên vải" hidden></svg>
+      </div>
+      <div class="summary">
+        <dl>
+          <div><dt id="time-label">Thời gian</dt><dd id="elapsed">0,0 s</dd></div>
+          <div><dt>Số bộ / Tối đa</dt><dd id="count">- / -</dd></div>
+          <div id="dimensions" hidden><dt>Khổ vải</dt><dd id="size"></dd></div>
+        </dl>
+        <a id="download" class="action" hidden>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+          Tải kết quả JSON
+        </a>
+      </div>
+    </section>
+    <section id="validation" aria-labelledby="checks" hidden>
+      <div class="heading">
+        <div>
+          <h2 id="checks">Kết quả kiểm tra</h2>
+          <p id="hint">Nf là số bộ hợp lệ, Ne là số bộ lỗi. WA là diện tích vải thừa.</p>
+        </div>
+      </div>
+      <table aria-labelledby="checks">
+        <thead>
+          <tr><th>Chế độ</th><th>Nf</th><th>Ne</th><th>WA (mm²)</th><th>Khe nhỏ nhất (mm)</th></tr>
+        </thead>
+        <tbody id="metrics"></tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>

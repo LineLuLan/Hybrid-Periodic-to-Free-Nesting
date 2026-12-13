@@ -1,0 +1,8 @@
+.handoff/
+data/
+target/
+# Bench output: keep only the per-config metric CSVs and the summary.
+results/*
+!results/*.csv
+!results/summary.md
+
