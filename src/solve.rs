@@ -79,6 +79,9 @@ pub struct Options {
     pub warm: Warm,
     #[arg(long, default_value_t = Options::default().jump_secs)]
     pub jump_secs: f64,
+    /// Cap each race attempt and stop on a missed next set. Zero skips the race.
+    #[arg(long)]
+    pub race_secs: Option<f64>,
 }
 
 impl Default for Options {
@@ -99,11 +102,24 @@ impl Default for Options {
             pitch: true,
             warm: Warm::Stack,
             jump_secs: 15.,
+            race_secs: None,
         }
     }
 }
 
 impl Options {
+    /// Contest configuration chosen on 2026-12-15 from bench runs t1/t2/t3
+    /// (`results/t3_x9_r0_cell35.csv`). CLI defaults stay unchanged.
+    pub fn contest() -> Self {
+        Self {
+            deadline: 110.,
+            double: 2,
+            race_secs: Some(0.),
+            cell_secs: 35.,
+            ..Self::default()
+        }
+    }
+
     fn publish(&self, phase: &'static str, best_n: usize) {
         if let Some(progress) = &self.progress {
             *progress.lock().unwrap() = Progress { phase, best_n };
@@ -133,10 +149,44 @@ pub struct Outcome {
     pub b_n: usize,
     pub final_n: usize,
     pub attempts: u64,
+    pub best_ms: u64,
+    pub trace: Vec<TraceEvent>,
     pub live_lanes: LiveLanes,
 }
 
-struct BestStore(Mutex<(usize, Solution)>);
+#[derive(Debug)]
+pub struct TraceEvent {
+    pub ms: u64,
+    pub phase: &'static str,
+    pub n: usize,
+}
+
+pub fn format_trace(trace: &[TraceEvent]) -> String {
+    trace
+        .iter()
+        .map(|e| format!("{}:{}@{}", e.phase, e.n, e.ms))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+struct BestStore(Mutex<Best>);
+
+struct Best {
+    n: usize,
+    solution: Solution,
+    start: Instant,
+    trace: Vec<TraceEvent>,
+}
+
+impl Best {
+    fn record(&mut self, phase: &'static str) {
+        self.trace.push(TraceEvent {
+            ms: self.start.elapsed().as_millis() as u64,
+            phase,
+            n: self.n,
+        });
+    }
+}
 
 // Validation and repair have no cancellation API. Bound the caller's wait
 // and keep late results isolated from the store, just like engine lanes.
@@ -180,14 +230,31 @@ fn checked(inst: &Instance, mut sol: Solution) -> Result<(usize, Solution), Stri
 }
 
 impl BestStore {
-    fn offer(&self, candidate: (usize, Solution)) -> bool {
+    fn new(start: Instant, n: usize, solution: Solution) -> Self {
+        let mut best = Best {
+            n,
+            solution,
+            start,
+            trace: Vec::new(),
+        };
+        best.record("shelf");
+        Self(Mutex::new(best))
+    }
+
+    fn mark(&self, phase: &'static str) {
+        self.0.lock().unwrap().record(phase);
+    }
+
+    fn offer(&self, phase: &'static str, (n, solution): (usize, Solution)) -> bool {
         let mut best = self.0.lock().unwrap();
-        if candidate.0 > best.0 {
-            *best = candidate;
-            true
-        } else {
-            false
+        if n <= best.n {
+            return false;
         }
+        best.n = n;
+        best.solution = solution;
+        // Timestamp inside the update lock so competing offers stay in order.
+        best.record(phase);
+        true
     }
 }
 
@@ -850,7 +917,7 @@ impl Search<'_> {
         let debug = std::env::var_os("HPFN_DEBUG").is_some();
         let limit = self.inst.n_max().min(PLAN_CAP);
         loop {
-            let n = best.0.lock().unwrap().0;
+            let n = best.0.lock().unwrap().n;
             let target = n + 1;
             let skip = |reason: &str| {
                 if debug {
@@ -885,7 +952,7 @@ impl Search<'_> {
                 }) else {
                     return false;
                 };
-                candidate.0 == target && !self.stopped() && best.offer(candidate)
+                candidate.0 == target && !self.stopped() && best.offer("shrink", candidate)
             };
             if choice.total <= self.inst.l {
                 let accepted = retile(&work, &plan);
@@ -992,7 +1059,10 @@ impl Search<'_> {
         let mut jump = 0;
         let mut retry_cold = false;
         while !self.stopped() {
-            let (n, incumbent) = best.0.lock().unwrap().clone();
+            let (n, incumbent) = {
+                let best = best.0.lock().unwrap();
+                (best.n, best.solution.clone())
+            };
             if n >= limit {
                 break;
             }
@@ -1034,6 +1104,9 @@ impl Search<'_> {
                 .stop
                 .saturating_duration_since(Instant::now())
                 .as_secs_f64();
+            if let Some(cap) = self.opts.race_secs {
+                secs = secs.min(cap);
+            }
             if target > n + 1 {
                 secs = secs.min(self.opts.jump_secs);
             }
@@ -1071,7 +1144,7 @@ impl Search<'_> {
                         };
                         let candidate = candidate?;
                         let count = candidate.0;
-                        if best.offer(candidate) {
+                        if best.offer("race", candidate) {
                             self.opts.publish("race", count);
                             won = true;
                             cancel.store(true, Ordering::Release);
@@ -1092,7 +1165,7 @@ impl Search<'_> {
                 retry_cold = true;
                 continue;
             }
-            if !returned && target == n + 1 {
+            if target == n + 1 && (!returned || (self.opts.race_secs.is_some() && !won)) {
                 break;
             }
         }
@@ -1137,6 +1210,9 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
     duration(opts.double_secs)?;
     duration(opts.shrink_secs)?;
     duration(opts.jump_secs)?;
+    if let Some(secs) = opts.race_secs {
+        duration(secs)?;
+    }
     let (stop, drain_until) = cutoffs(start, budget)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let attempt = Arc::new(Mutex::new(cancel.clone()));
@@ -1166,19 +1242,21 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
     })
     .flatten()
     .unwrap_or_else(|| checked(inst, Solution::default()))?;
-    let best = BestStore(Mutex::new((shelf_n, shelf.clone())));
+    let best = BestStore::new(start, shelf_n, shelf.clone());
     let mut b_n = 0;
     if opts.strategy != Strategy::A && !search.stopped() {
         opts.publish("cells", shelf_n);
         if let Some(b) = search.cells()? {
             b_n = b.0;
-            best.offer(b);
+            best.offer("cells", b);
         }
+        best.mark("cells_end");
     }
     if opts.shrink && opts.strategy != Strategy::A {
         search.shrink(&search.cells, &best)?;
+        best.mark("shrink_end");
     }
-    let attempts = if opts.strategy != Strategy::B {
+    let attempts = if opts.strategy != Strategy::B && opts.race_secs != Some(0.) {
         #[cfg(test)]
         if opts.strategy == Strategy::Ab && opts.double > 0 && !search.stopped() {
             // `before()` workers are counted too and may still be exiting after
@@ -1189,15 +1267,24 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
             }
             assert_eq!(search.live_lanes.count(), 0, "cell lane alive before race");
         }
-        let current = best.0.lock().unwrap().0;
+        let current = best.0.lock().unwrap().n;
         opts.publish("race", current);
-        search.race(&best, shelf)?
+        let attempts = search.race(&best, shelf)?;
+        best.mark("race_end");
+        attempts
     } else {
         0
     };
     drop(done);
     watchdog.join().map_err(|_| "watchdog panicked")?;
-    let (final_n, solution) = best.0.into_inner().unwrap();
+    let Best {
+        n: final_n,
+        solution,
+        trace,
+        ..
+    } = best.0.into_inner().unwrap();
+    // Counts only increase, so the first match always precedes any end marker.
+    let best_ms = trace.iter().find(|event| event.n == final_n).unwrap().ms;
     opts.publish("validate", final_n);
     Ok(Outcome {
         solution,
@@ -1205,6 +1292,8 @@ fn run(inst: &Instance, opts: &Options, start: Instant, engine: Engine) -> Resul
         b_n,
         final_n,
         attempts,
+        best_ms,
+        trace,
         live_lanes: search.live_lanes,
     })
 }
@@ -1214,6 +1303,30 @@ mod tests {
     use super::*;
     use crate::io::{parse_instance, read_instance};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn contest_options_override_only_the_bench_settings() {
+        let contest = Options::contest();
+        let defaults = Options::default();
+
+        assert_eq!(contest.deadline, 110.0);
+        assert_eq!(contest.double, 2);
+        assert_eq!(contest.race_secs, Some(0.0));
+        assert_eq!(contest.cell_secs, 35.0);
+
+        assert_eq!(contest.progress.is_some(), defaults.progress.is_some());
+        assert_eq!(contest.threads, defaults.threads);
+        assert_eq!(contest.lane_workers, defaults.lane_workers);
+        assert_eq!(contest.max_k, defaults.max_k);
+        assert_eq!(contest.double_secs, defaults.double_secs);
+        assert_eq!(contest.shrink, defaults.shrink);
+        assert_eq!(contest.shrink_plan, defaults.shrink_plan);
+        assert_eq!(contest.shrink_secs, defaults.shrink_secs);
+        assert_eq!(contest.pitch, defaults.pitch);
+        assert_eq!(contest.warm, defaults.warm);
+        assert_eq!(contest.jump_secs, defaults.jump_secs);
+        assert_eq!(contest.strategy, defaults.strategy);
+    }
 
     fn training() -> Instance {
         read_instance("data/train/set_000000.json").unwrap()
@@ -1324,6 +1437,210 @@ mod tests {
             placements,
             density: 0.,
             elapsed_secs: 0.,
+        }
+    }
+
+    #[test]
+    fn trace_uses_run_start_and_first_time_at_final_count() {
+        let opts = Options {
+            max_k: 1,
+            threads: 1,
+            ..Default::default()
+        };
+        let start = Instant::now() - Duration::from_millis(100);
+        let out = run(&rectangles(), &opts, start, |_, job| {
+            if job.n_sets == 1 {
+                return Ok(rotated(1));
+            }
+            thread::sleep(Duration::from_millis(20));
+            Err("no improvement".into())
+        })
+        .unwrap();
+        let events: Vec<_> = out.trace.iter().map(|e| (e.phase, e.n)).collect();
+        assert_eq!(
+            events,
+            [
+                ("shelf", 4),
+                ("cells", 7),
+                ("cells_end", 7),
+                ("race_end", 7)
+            ]
+        );
+        assert!(out.trace[0].ms >= 100);
+        assert!(out.trace.windows(2).all(|w| w[0].ms <= w[1].ms));
+        assert_eq!(out.best_ms, out.trace[1].ms);
+        assert!(out.best_ms < out.trace[3].ms);
+        assert!(u128::from(out.best_ms) <= start.elapsed().as_millis());
+    }
+
+    #[test]
+    fn concurrent_offers_trace_only_accepted_counts_in_order() {
+        let best = BestStore::new(Instant::now(), 4, Solution::default());
+        let accepted = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for n in [5, 6, 5, 4, 7, 6, 7] {
+                let best = &best;
+                let accepted = &accepted;
+                scope.spawn(move || {
+                    if best.offer("race", (n, Solution::default())) {
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let best = best.0.into_inner().unwrap();
+        assert_eq!(best.trace.len(), 1 + accepted.into_inner());
+        assert_eq!(best.trace.last().unwrap().n, 7);
+        assert!(
+            best.trace
+                .windows(2)
+                .all(|w| w[0].n < w[1].n && w[0].ms <= w[1].ms)
+        );
+    }
+
+    #[test]
+    fn trace_format_is_csv_safe() {
+        let trace = [
+            TraceEvent {
+                ms: 800,
+                phase: "shelf",
+                n: 25,
+            },
+            TraceEvent {
+                ms: 41000,
+                phase: "cells",
+                n: 31,
+            },
+        ];
+        assert_eq!(format_trace(&trace), "shelf:25@800;cells:31@41000");
+    }
+
+    fn capped_race(secs: f64) -> Options {
+        Options {
+            strategy: Strategy::A,
+            threads: 1,
+            deadline: 5.,
+            race_secs: Some(secs),
+            jump_secs: 0.,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn zero_race_secs_skips_the_race() {
+        let start = Instant::now();
+        let out = run(&rectangles(), &capped_race(0.), start, |_, _| {
+            Err("miss".into())
+        })
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!((out.attempts, out.final_n), (0, out.shelf_n));
+        assert_eq!(out.trace.len(), 1);
+        assert_eq!(out.trace[0].phase, "shelf");
+        assert_eq!(out.best_ms, out.trace[0].ms);
+    }
+
+    #[test]
+    fn capped_race_stops_on_a_returned_miss_but_continues_after_a_win() {
+        static JOBS: Mutex<Vec<(u32, f64)>> = Mutex::new(Vec::new());
+        fn fake<const WIN: bool>(_: &Instance, job: &StripJob) -> Result<StripResult, String> {
+            JOBS.lock().unwrap().push((job.n_sets, job.explore_secs));
+            if WIN && job.n_sets == 5 {
+                return Ok(rotated(5));
+            }
+            thread::sleep(Duration::from_secs_f64(job.explore_secs));
+            Ok(rotated(8)) // too long, but the lane returned successfully
+        }
+        for win in [false, true] {
+            let engine: Engine = if win { fake::<true> } else { fake::<false> };
+            let start = Instant::now();
+            let out = run(&rectangles(), &capped_race(0.5), start, engine).unwrap();
+            assert!(start.elapsed() < Duration::from_secs_f64(2.5));
+            let jobs = std::mem::take(&mut *JOBS.lock().unwrap());
+            assert_eq!(out.attempts, 1 + u64::from(win));
+            assert_eq!(out.final_n, out.shelf_n + usize::from(win));
+            assert_eq!(jobs, &[(5, 0.5), (6, 0.5)][..out.attempts as usize]);
+            assert_eq!(out.trace.last().unwrap().phase, "race_end");
+            assert_eq!(out.best_ms, out.trace[usize::from(win)].ms);
+            if win {
+                assert_eq!(out.trace[1].phase, "race");
+            }
+        }
+    }
+
+    #[test]
+    fn remaining_time_limits_both_modes_but_only_capped_race_stops_on_a_miss() {
+        static JOBS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+        for (race_secs, attempts) in [(None, 2), (Some(10.), 1)] {
+            let opts = Options {
+                strategy: Strategy::A,
+                threads: 1,
+                deadline: 5.,
+                race_secs,
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let (stop, _) = cutoffs(start, Duration::from_secs_f64(opts.deadline)).unwrap();
+            let out = run(&rectangles(), &opts, start, |_, job| {
+                JOBS.lock().unwrap().push(job.explore_secs);
+                if job.seed == 0 {
+                    Ok(rotated(8))
+                } else {
+                    Err("done".into())
+                }
+            })
+            .unwrap();
+            let jobs = std::mem::take(&mut *JOBS.lock().unwrap());
+            assert_eq!(out.attempts, attempts);
+            assert_eq!(jobs.len(), attempts as usize);
+            for secs in jobs {
+                assert!(secs <= (stop - start).as_secs_f64());
+                assert!(secs >= stop.saturating_duration_since(Instant::now()).as_secs_f64());
+            }
+        }
+    }
+
+    #[test]
+    fn capped_race_retries_rejected_warm_start_and_falls_back_after_jump() {
+        static JOBS: Mutex<Vec<(u32, bool, f64)>> = Mutex::new(Vec::new());
+        for jump_secs in [0.25, 1.] {
+            let opts = Options {
+                jump_secs,
+                ..capped_race(0.5)
+            };
+            let out = run(&rectangles(), &opts, Instant::now(), |_, job| {
+                let warm = job.warm_start.is_some();
+                JOBS.lock()
+                    .unwrap()
+                    .push((job.n_sets, warm, job.explore_secs));
+                match (job.n_sets, warm) {
+                    (5, true) => Err("warm start: rejected".into()),
+                    (5, false) => Ok(rotated(5)),
+                    _ => Err("miss".into()),
+                }
+            })
+            .unwrap();
+            assert_eq!((out.attempts, out.final_n), (4, 5));
+            assert_eq!(
+                std::mem::take(&mut *JOBS.lock().unwrap()),
+                [
+                    (5, true, 0.5),
+                    (5, false, 0.5),
+                    (7, true, jump_secs.min(0.5)),
+                    (6, true, 0.5)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_race_secs_are_errors() {
+        for secs in [-1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = run(&rectangles(), &capped_race(secs), Instant::now(), |_, _| {
+                Err("miss".into())
+            })
+            .unwrap_err();
+            assert!(err.starts_with("invalid time:"));
         }
     }
 
@@ -2677,15 +2994,15 @@ mod tests {
             let initial = tile(&inst, &[region(pair(0., 50.))], &vec![0; n]);
             let incumbent = checked(&inst, initial).unwrap();
             assert_eq!(incumbent.0, n);
-            (inst, cells, BestStore(Mutex::new(incumbent)))
+            (inst, cells, BestStore::new(Instant::now(), n, incumbent.1))
         }
 
         fn assert_best(inst: &Instance, best: &BestStore, n: usize, width: f64) {
             let best = best.0.lock().unwrap();
-            assert_eq!(best.0, n);
-            let report = validate(inst, &emit(inst, &best.1), Mode::Strict).unwrap();
+            assert_eq!(best.n, n);
+            let report = validate(inst, &emit(inst, &best.solution), Mode::Strict).unwrap();
             assert_eq!((report.ne, report.n_valid), (0, n));
-            let (lo, hi) = extent(inst, &best.1);
+            let (lo, hi) = extent(inst, &best.solution);
             assert!(
                 lo.abs() < 1e-9 && (hi - width).abs() < 1e-7,
                 "extent {lo}..{hi}"
@@ -2722,7 +3039,7 @@ mod tests {
                     assert!((jobs[0].1 - 97.092).abs() < 1e-8);
                     assert_best(&inst, &best, 5, 489.04);
                     let winner = best.0.lock().unwrap();
-                    for set in winner.1.placements.chunks_exact(2) {
+                    for set in winner.solution.placements.chunks_exact(2) {
                         assert!((set[1].tx - set[0].tx - 87.).abs() < 1e-8);
                     }
                 }
@@ -2742,7 +3059,7 @@ mod tests {
                     let search = double_search(&inst, &opts, |_, _| Err("miss".into()));
                     search.shrink(&cells, &best).unwrap();
                     assert_eq!(
-                        best.0.lock().unwrap().0,
+                        best.0.lock().unwrap().n,
                         if length == total { 4 } else { 3 }
                     );
                 }
@@ -2878,7 +3195,7 @@ mod tests {
                     "cap" => {
                         inst.l = 2_000_000.;
                         assert!(inst.n_max() > PLAN_CAP);
-                        best.0.lock().unwrap().0 = PLAN_CAP;
+                        best.0.lock().unwrap().n = PLAN_CAP;
                     }
                     _ => {}
                 }
@@ -2891,7 +3208,7 @@ mod tests {
                 if case == "cancel" {
                     search.cancel.store(true, Ordering::Release);
                 }
-                let initial = best.0.lock().unwrap().0;
+                let initial = best.0.lock().unwrap().n;
                 search.shrink(&cells, &best).unwrap();
                 let jobs = std::mem::take(&mut *JOBS.lock().unwrap());
                 if case == "exact" {
@@ -2899,7 +3216,7 @@ mod tests {
                 } else {
                     assert!(jobs.is_empty(), "{case}");
                 }
-                assert_eq!(best.0.lock().unwrap().0, initial);
+                assert_eq!(best.0.lock().unwrap().n, initial);
             }
         }
 
@@ -3338,6 +3655,18 @@ mod tests {
                 }
                 let out = handle.join().unwrap().unwrap();
                 assert_eq!((out.b_n, out.final_n, out.attempts), (2, 4, 1));
+                let events: Vec<_> = out.trace.iter().map(|e| (e.phase, e.n)).collect();
+                assert_eq!(
+                    events,
+                    [
+                        ("shelf", out.shelf_n),
+                        ("cells_end", out.shelf_n),
+                        ("shrink", 4),
+                        ("shrink_end", 4),
+                        ("race_end", 4)
+                    ]
+                );
+                assert_eq!(out.best_ms, out.trace[2].ms);
             });
         }
 

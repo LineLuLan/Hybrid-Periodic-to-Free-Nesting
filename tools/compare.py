@@ -155,12 +155,14 @@ def compare(paths, baseline):
 
 def self_test():
     """Check paired results and report formatting on temporary CSVs."""
-    def write_csv(path, rows):
+    def write_csv(path, rows, *, timing=False):
         with path.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow(COLUMNS)
+            writer.writerow(COLUMNS + (("best_ms", "trace") if timing else ()))
             for name, bound, b_n, final_n, ms, checker, attempts in rows:
-                writer.writerow((name, bound, 0, b_n, final_n, ms, checker, "ab", attempts))
+                row = (name, bound, 0, b_n, final_n, ms, checker, "ab", attempts)
+                extra = (1, f"shelf:0@0;race:{final_n}@1") if timing else ()
+                writer.writerow(row + extra)
 
     with TemporaryDirectory() as temp:
         baseline = Path(temp) / "baseline.csv"
@@ -183,7 +185,7 @@ def self_test():
             ("e.json", 10, 1, 7, 1, 0, 1),
             ("t.json", 10, 7, 8, 1, 0, 1),
             ("y.json", 100, 4, 99, 1, 0, 1),
-        ])
+        ], timing=True)
         with candidate.open("a", encoding="utf-8") as stream:
             stream.write("unfinished.json,10,0")
 

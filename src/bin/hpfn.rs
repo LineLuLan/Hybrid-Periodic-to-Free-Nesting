@@ -5,7 +5,7 @@ use hpfn::{
     geom::Point,
     io::{emit, read_instance},
     shelf,
-    solve::{LiveLanes, Options, solve_from},
+    solve::{LiveLanes, Options, format_trace, solve_from},
     validate::{Mode, Report, repair, validate},
 };
 use serde::Deserialize;
@@ -360,7 +360,7 @@ fn bench(
     let csv_error = |e| format!("{}: {e}", csv.display());
     write(
         csv,
-        "file,n_max,shelf_n,b_n,final_n,ms,ne_checker,strategy,attempts\n",
+        "file,n_max,shelf_n,b_n,final_n,ms,ne_checker,strategy,attempts,best_ms,trace\n",
     )?;
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -386,9 +386,9 @@ fn bench(
             .as_deref()
             .filter(|_| resume)
             .and_then(|path| resume_output(&inst, path));
-        let (shelf_n, b_n, n, ms, ne_checker, row_strategy, attempts) =
+        let (shelf_n, b_n, n, ms, ne_checker, row_strategy, attempts, best_ms, trace) =
             if let Some((n, ne_checker)) = existing {
-                (0, 0, n, 0, ne_checker, "resumed", 0)
+                (0, 0, n, 0, ne_checker, "resumed", 0, 0, "resumed".into())
             } else {
                 let result = solve_from(&inst, opts, start).map_err(|e| format!("{name}: {e}"))?;
                 pending.push(result.live_lanes);
@@ -406,12 +406,14 @@ fn bench(
                     checker.ne,
                     strategy.get_name(),
                     result.attempts,
+                    result.best_ms,
+                    format_trace(&result.trace),
                 )
             };
         let n_max = inst.n_max();
         writeln!(
             file,
-            "{},{n_max},{shelf_n},{b_n},{n},{ms},{ne_checker},{row_strategy},{attempts}",
+            "{},{n_max},{shelf_n},{b_n},{n},{ms},{ne_checker},{row_strategy},{attempts},{best_ms},{trace}",
             csv_name(name),
         )
         .map_err(csv_error)?;
@@ -477,12 +479,13 @@ fn run(action: Action, start: Instant) -> Result<bool, String> {
             let result = solve_from(&inst, &options, start)?;
             write(&output, &emit(&inst, &result.solution))?;
             println!(
-                "n={} shelf_n={} b_n={} attempts={} ms={}",
+                "n={} shelf_n={} b_n={} attempts={} ms={} best_ms={}",
                 result.final_n,
                 result.shelf_n,
                 result.b_n,
                 result.attempts,
-                start.elapsed().as_millis()
+                start.elapsed().as_millis(),
+                result.best_ms
             );
         }
         Action::Bench {

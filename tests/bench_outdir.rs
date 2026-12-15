@@ -10,7 +10,7 @@ use std::{
 };
 
 const INPUT: &str = r#"{"L":8,"W":4,"pieces":[{"id":"p","quantity":1,"radius":1}]}"#;
-const HEADER: &str = "file,n_max,shelf_n,b_n,final_n,ms,ne_checker,strategy,attempts";
+const HEADER: &str = "file,n_max,shelf_n,b_n,final_n,ms,ne_checker,strategy,attempts,best_ms,trace";
 
 struct Fixture(PathBuf);
 
@@ -71,7 +71,11 @@ fn bench_writes_the_same_layout_as_solve() {
     for name in ["two", "three", "four", "five"] {
         fs::write(fixture.0.join(format!("inputs/{name}.json")), INPUT).unwrap();
     }
-    assert_success(fixture.run(&["solve", "inputs/one.json", "-o", "solve.json"]));
+    let solve = fixture.run(&["solve", "inputs/one.json", "-o", "solve.json"]);
+    let stdout = String::from_utf8_lossy(&solve.stdout);
+    let (_, best_ms) = stdout.trim_end().rsplit_once(" best_ms=").unwrap();
+    assert!(best_ms.parse::<u64>().is_ok());
+    assert_success(solve);
     assert_success(fixture.bench(&["--out-dir", "out", "--step", "2", "--limit", "2"]));
 
     let expected = fs::read(fixture.0.join("solve.json")).unwrap();
@@ -109,7 +113,7 @@ fn resume_preserves_a_valid_layout_and_logs_its_count() {
     assert!(n_max > 0);
     assert_eq!(
         fixture.rows(),
-        [format!("one.json,{n_max},0,0,1,0,0,resumed,0")]
+        [format!("one.json,{n_max},0,0,1,0,0,resumed,0,0,resumed")]
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
@@ -161,12 +165,17 @@ fn bench_without_an_output_directory_still_logs_the_solve() {
     let rows = fixture.rows();
     assert_eq!(rows.len(), 1);
     let fields: Vec<_> = rows[0].split(',').collect();
-    assert_eq!(fields.len(), 9);
+    assert_eq!(fields.len(), 11);
     assert_eq!(fields[0], "one.json");
     assert_eq!(fields[1].parse::<usize>().unwrap(), inst.n_max());
     // Short positive deadlines now leave time for search, so it may beat the shelf.
     assert!(fields[2].parse::<usize>().unwrap() <= fields[4].parse::<usize>().unwrap());
     assert!(fields[4].parse::<usize>().unwrap() > 0);
-    assert_eq!(&fields[6..], ["0", "b", "0"]);
+    assert_eq!(&fields[6..9], ["0", "b", "0"]);
+    assert!(fields[9].parse::<u64>().unwrap() <= fields[5].parse::<u64>().unwrap());
+    assert!(fields[10].starts_with(&format!("shelf:{}@", fields[2])));
+    assert!(fields[10].contains(&format!(";cells_end:{}@", fields[4])));
+    assert!(fields[10].contains(&format!(":{}@{};", fields[4], fields[9])));
+    assert!(!fields[10].contains("race_end"));
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
 }

@@ -10,6 +10,8 @@ import sys
 
 
 SCHEDULED_BENCHMARKS = ("bench_a_s0.csv", "bench_ab_s0.csv", "bench_ab_s8.csv")
+# Require only the fields used by both generations of bench reports.
+BENCH_COLUMNS = ("file", "n_max", "shelf_n", "final_n", "ms", "ne_checker", "strategy")
 UNAVAILABLE = "—"
 
 
@@ -112,11 +114,7 @@ def summarize(root):
     notes, summary, benchmarks = [], [], {}
     bench_names = set(SCHEDULED_BENCHMARKS) | {path.name for path in results.glob("bench_*.csv")}
     for name in sorted(bench_names):
-        rows = read_rows(
-            results / name,
-            ("file", "n_max", "shelf_n", "final_n", "ms", "ne_checker", "strategy"),
-            notes,
-        )
+        rows = read_rows(results / name, BENCH_COLUMNS, notes)
         if rows is not None:
             benchmarks[name] = rows
             summary.append(totals(name, rows, "final_n", checker="ne_checker", timing=True))

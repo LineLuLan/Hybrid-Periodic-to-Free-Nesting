@@ -61,7 +61,7 @@ impl Job {
         let mut opts = Options {
             threads,
             progress: Some(self.progress.clone()),
-            ..Default::default()
+            ..Options::contest()
         };
         if let Ok(value) = env::var("HPFN_DEADLINE_SECS") {
             opts.deadline = value.parse().map_err(|_| "invalid HPFN_DEADLINE_SECS")?;
